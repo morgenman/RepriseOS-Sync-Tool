@@ -1,0 +1,9 @@
+# environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+# separate repositories, linked or cloned here
+osos-lab
+repriseos-installer/
+# Apple firmware (not redistributable)
+firmware/*.ipsw
