@@ -151,6 +151,8 @@ def read(path: str) -> dict:
     if ext == ".opus":
         out["samplerate"] = 48000  # Opus always decodes at 48 kHz; mutagen reports none
     out["codec"] = str(getattr(info, "codec", "") or "")
+    out["channels"] = int(getattr(info, "channels", 0) or 0)
+    out["bits"] = int(getattr(info, "bits_per_sample", 0) or 0)
     vbr = False
     if ext == ".mp3":
         from mutagen.mp3 import BitrateMode

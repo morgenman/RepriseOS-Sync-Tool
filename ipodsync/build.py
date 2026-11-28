@@ -64,6 +64,8 @@ class Track:
     released: int = 0           # unix seconds (podcast episode date)
     description: str = ""
     genius_id: int = 0          # Extras.itdb Genius key (0 = no Genius for this track)
+    stream_rate: int = 0        # decoded by the firmware: the 16-bit PCM it serves ...
+    stream_channels: int = 0    # ... (0 = played natively)
     # assigned at build time
     id: int = 0
     dbid: int = 0
@@ -86,6 +88,7 @@ def track_from_tags(location: str, t: dict, size: int, mtime: int, ext: str | No
     marker, kind, _ = FORMATS[ext]
     if ext in (".m4a", ".m4b") and t.get("codec", "").startswith("alac"):
         kind = "Apple Lossless audio file"
+    stream_rate, stream_channels = decoded_stream(ext, t)
     genres = t.get("genres") or []
     return Track(
         location=location,
@@ -99,7 +102,25 @@ def track_from_tags(location: str, t: dict, size: int, mtime: int, ext: str | No
         samplerate=t.get("samplerate", 0), size=size, mtime=mtime,
         filetype=marker, kind=kind, vbr=t.get("vbr", False),
         compilation=t.get("compilation", False), bpm=t.get("bpm", 0),
+        stream_rate=stream_rate, stream_channels=stream_channels,
     )
+
+
+def decoded_stream(ext: str, t: dict) -> tuple[int, int]:
+    """(rate, channels) of the 16-bit PCM the firmware's decoders serve for this
+    file as a virtual WAV, or (0, 0) if Apple's own decoders play it. Mirrors
+    payload/codecs: Opus is 48 kHz; FLAC, Vorbis and WAV halve the rate until it
+    is at most 48 kHz and keep at most two channels."""
+    rate, channels, bits = t.get("samplerate", 0), t.get("channels", 0) or 2, t.get("bits", 0)
+    if ext == ".wav" and not (bits > 16 or rate > 48000 or channels > 2):
+        return 0, 0
+    if ext not in (".opus", ".ogg", ".oga", ".flac", ".wav"):
+        return 0, 0
+    if ext == ".opus":
+        rate = 48000
+    while rate > 48000:
+        rate //= 2
+    return rate or 44100, min(channels, 2)
 
 
 def track_from_file(root: str, relpath: str) -> Track:
@@ -136,8 +157,16 @@ def mhit(t: Track, id_0x24: bytes) -> Chunk:
     h[0x1D] = 1 if t.filetype == b"MP3 " else 0      # type2
     h[0x1E] = 1 if t.compilation else 0
     h[0x1F] = max(0, min(100, t.rating))
-    P("IIII", 0x20, _mac(t.mtime), t.size, t.length_ms, t.track_nr)
-    P("IIII", 0x30, t.tracks, t.year, t.bitrate, (t.samplerate << 16) & 0xFFFFFFFF)
+    # Apple's player sizes its read-ahead from these, so a decoded file must
+    # describe the PCM it actually receives: with the source's bitrate (e.g.
+    # 142 kbps Opus for 1536 kbps of PCM) it refilled too late and skipped.
+    size, bitrate, rate = t.size, t.bitrate, t.samplerate
+    if t.stream_rate:
+        rate = t.stream_rate
+        bitrate = rate * t.stream_channels * 16 // 1000
+        size = 44 + t.length_ms * rate // 1000 * t.stream_channels * 2
+    P("IIII", 0x20, _mac(t.mtime), size, t.length_ms, t.track_nr)
+    P("IIII", 0x30, t.tracks, t.year, bitrate, (rate << 16) & 0xFFFFFFFF)
     P("II", 0x50, t.playcount, t.playcount)
     P("I", 0x58, _mac(t.last_played))
     P("I", 0x5C, t.disc_nr)
@@ -150,7 +179,7 @@ def mhit(t: Track, id_0x24: bytes) -> Chunk:
     P("H", 0x7C, 1 if t.art_id else 0)              # artwork count
     P("I", 0x80, t.art_size if t.art_id else 0)     # original artwork size
     h[0xA4] = 1 if t.art_id else 2                   # has artwork: 1 yes, 2 no
-    P("f", 0x88, float(t.samplerate))
+    P("f", 0x88, float(rate))
     P("I", 0x8C, _mac(t.released))                   # release date
     P("II", 0x9C, t.skipcount, _mac(t.last_skipped))
     P("Q", 0xA8, t.dbid)                             # dbid2
@@ -162,7 +191,7 @@ def mhit(t: Track, id_0x24: bytes) -> Chunk:
     P("I", 0xD0, 4 if t.podcast else 1)              # mediatype: podcast / audio
     P("I", 0x120, t.album_id)
     h[0x124:0x12C] = id_0x24
-    P("I", 0x12C, t.size)
+    P("I", 0x12C, size)
     P("Q", 0x134, 0x808080808080)
     P("I", 0x160, t.art_id)                          # mhii link into the ArtworkDB
     P("Q", 0x1E4, t.genius_id)                       # Genius ID (firmware record +0x118)
