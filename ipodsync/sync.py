@@ -103,13 +103,15 @@ class Shortener:
         return a if a.isascii() and a.isprintable() else name
 
     def folders(self, rel: str) -> str | None:
-        """Every folder below the top one by its 8.3 alias; the file name stays long.
+        """Every component below the top folder by its 8.3 alias, file name included.
 
-        Apple's FAT driver cannot open some folders by their long names (seen on
-        this card: entries Linux reads fine are "not found" on the iPod), but it
-        always finds the 8.3 alias, so locations avoid long folder names."""
+        Apple's FAT driver cannot find some entries by their long names that
+        Linux reads fine: an artist folder and a FLAC file on this card, both
+        with long-name slots straddling a 1 KB boundary in their directory. It
+        always finds the 8.3 alias, so locations avoid long names altogether
+        (the firmware takes .FLA/.OPU for .flac/.opus)."""
         parts = rel.split("/")
-        for i in range(1, len(parts) - 1):
+        for i in range(1, len(parts)):
             parts[i] = self.alias("/".join(rel.split("/")[:i]), rel.split("/")[i])
         out = "/".join(parts)
         return out if fits(out) else self(out)
@@ -341,6 +343,8 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
             continue
         shortened += loc != p and not short_folders
         t = track_from_tags(loc, r.tags, r.size, r.mtime, ext=ext)
+        if not r.tags.get("title"):  # the location's name is an 8.3 alias
+            t.title = os.path.splitext(os.path.basename(p))[0]
         t.id, t.dbid, t.added = r.id, r.dbid, r.added
         t.playcount, t.skipcount, t.rating = r.playcount, r.skipcount, r.rating
         t.last_played, t.last_skipped = r.last_played, r.last_skipped
@@ -438,7 +442,7 @@ def main(argv=None):
     ap.add_argument("--allow-mass-removal", action="store_true",
                     help="allow removing more than 10%% of the library in one sync")
     ap.add_argument("--long-folder-names", action="store_true",
-                    help="write folder names in full instead of their 8.3 aliases")
+                    help="write folder and file names in full instead of their 8.3 aliases")
     ap.add_argument("--experimental", action="append", default=[], metavar="EXT:N",
                     help="include up to N files of a not-yet-playable format, e.g. .opus:5")
     a = ap.parse_args(argv)
