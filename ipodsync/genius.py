@@ -10,7 +10,7 @@ The firmware's Genius engine (see docs/genius.md) needs:
 
 Similarity comes from the tags this library carries: the major genre, three
 moods (first = strongest), a region in the grouping field (Japan/Korea) and the
-decade. Tracks are grouped into "profiles" (identical values) and profiles are
+release year. Tracks are grouped into "profiles" (identical values) and profiles are
 compared with numpy, so 50k tracks take seconds.
 """
 from __future__ import annotations
@@ -33,6 +33,10 @@ MIX_SEEDS = 60               # seeds per mix (the firmware samples up to 100)
 MIN_MIX_TRACKS = 150         # smallest group that becomes a mix
 REGIONS = ("Japan", "Korea")
 MOOD_WEIGHTS = (3.0, 2.0, 1.0)
+# Release years: the full era bonus within ERA_YEARS of the seed, easing from
+# ERA_BONUS to ERA_EDGE across that span, then falling ERA_FALLOFF per year down
+# to ERA_FLOOR. Genre (4) and moods (up to ~4.7) still outweigh it.
+ERA_YEARS, ERA_BONUS, ERA_EDGE, ERA_FALLOFF, ERA_FLOOR = 10, 2.0, 1.5, 0.075, -1.0
 
 CONFIG_VERSION, METADATA_VERSION, SIMILARITIES_VERSION = 2, 1, 1   # firmware accepts 1..20
 DEFAULT_RESULTS, MIN_RESULTS = 25, 10
@@ -100,7 +104,17 @@ def config_blob() -> bytes:
 
 # ---------------------------------------------------------------- similarity
 def _profile(t: GTrack):
-    return (t.genre, tuple(t.moods[:3]), t.region, t.year // 10 * 10 if t.year else 0)
+    return (t.genre, tuple(t.moods[:3]), t.region, t.year if 1000 < t.year < 3000 else 0)
+
+
+def era_bonus(years_apart):
+    """Score for two known release years this far apart (scalar or numpy array)."""
+    import numpy as np
+
+    d = np.abs(np.asarray(years_apart, dtype=np.float32))
+    near = ERA_BONUS - (ERA_BONUS - ERA_EDGE) * d / ERA_YEARS
+    far = np.maximum(ERA_EDGE - ERA_FALLOFF * (d - ERA_YEARS), ERA_FLOOR)
+    return np.where(d <= ERA_YEARS, near, far)
 
 
 def _profile_scores(profiles: list[tuple]):
@@ -113,20 +127,22 @@ def _profile_scores(profiles: list[tuple]):
     g = np.array([genres[p[0]] for p in profiles])
     has_g = np.array([bool(p[0]) for p in profiles])
     r = np.array([REGIONS.index(p[2]) + 1 if p[2] in REGIONS else 0 for p in profiles])
-    dec = np.array([p[3] for p in profiles])
+    year = np.array([p[3] for p in profiles], dtype=np.int32)
+    span = int(year.max()) + 1 if n else 1
+    era = era_bonus(np.arange(span)).astype(np.float32)   # by years apart
     mw = np.zeros((n, max(1, len(moods))), dtype=np.float32)
     for i, p in enumerate(profiles):
         for w, m in zip(MOOD_WEIGHTS, p[1]):
             mw[i, moods[m]] = w
     for start in range(0, n, 512):
         sl = slice(start, min(n, start + 512))
-        s = 4.0 * ((g[sl, None] == g[None, :]) & has_g[sl, None])
-        s = s + (mw[sl] @ mw.T) / 3.0                                  # shared moods
-        s = s + 1.5 * ((r[sl, None] == r[None, :]) & (r[sl, None] > 0))
-        s = s - 0.75 * ((r[sl, None] > 0) != (r[None, :] > 0))           # region vs none
-        dd = np.abs(dec[sl, None] - dec[None, :])
-        known = (dec[sl, None] > 0) & (dec[None, :] > 0)
-        s = s + known * np.clip(1.0 - dd / 30.0, -0.5, 1.0)
+        f = np.float32
+        s = (mw[sl] @ mw.T) / f(3.0)                                    # shared moods
+        s += f(4.0) * ((g[sl, None] == g[None, :]) & has_g[sl, None])
+        s += f(1.5) * ((r[sl, None] == r[None, :]) & (r[sl, None] > 0))
+        s -= f(0.75) * ((r[sl, None] > 0) != (r[None, :] > 0))           # region vs none
+        known = (year[sl, None] > 0) & (year[None, :] > 0)
+        s += np.where(known, era[np.abs(year[sl, None] - year[None, :])], f(0))
         for k, i in enumerate(range(sl.start, sl.stop)):
             yield i, s[k]
 
@@ -134,6 +150,27 @@ def _profile_scores(profiles: list[tuple]):
 def _mix_name(genre: str, mood: str) -> str:
     g = genre.replace(" · ", "/").replace("Folk, World, & Country", "World")
     return mood if g in ("Other", "") else f"{mood} {g}"
+
+
+def _best_first(row, sizes):
+    """Profile indices by descending score, at least far enough to hold POOL
+    tracks. Sorting only the best few hundred keeps 20k+ profiles fast; ties
+    keep index order, as a full stable sort would."""
+    import numpy as np
+
+    n = len(row)
+    k = min(n, 256)
+    while True:
+        if k >= n:
+            return np.argsort(-row, kind="stable")
+        part = np.argpartition(-row, k - 1)[:k]
+        # include every profile tied with the k-th score so ties stay stable
+        cut = row[part].min()
+        part = np.flatnonzero(row >= cut)
+        order = part[np.argsort(-row[part], kind="stable")]
+        if sizes[order].sum() >= POOL or len(order) >= n:
+            return order
+        k *= 4
 
 
 def build(tracks: list[GTrack], seed: int = 0) -> GeniusData:
@@ -155,11 +192,11 @@ def build(tracks: list[GTrack], seed: int = 0) -> GeniusData:
 
     for i, row in _profile_scores(profiles):
         # Gather the best profiles until there are enough candidate tracks.
-        order = np.argsort(-row, kind="stable")
+        order = _best_first(row, sizes)
         cum = np.cumsum(sizes[order])
         take = order[: int(np.searchsorted(cum, POOL)) + 1]
         pool = [t for j in take for t in by_profile[profiles[j]]]
-        scores = np.concatenate([np.full(sizes[j], row[j]) for j in take])
+        scores = np.repeat(row[take], sizes[take])
         weights = 1.0 + scores - scores.min()
         for t in by_profile[profiles[i]]:
             # Weighted sample without replacement (Efraimidis-Spirakis keys),
