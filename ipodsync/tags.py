@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 
 AUDIO_EXTS = {".mp3", ".m4a", ".m4b", ".aac", ".wav", ".opus", ".ogg", ".oga", ".flac"}
+VIDEO_EXTS = {".m4v", ".mp4", ".mov"}
+MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
 
 # ext -> (iTunesDB filetype marker, kind string, playable on the device today)
 FORMATS = {
@@ -20,6 +22,9 @@ FORMATS = {
     ".ogg": (b"WAV ", "Ogg Vorbis audio file", True),   # decoded by the RepriseOS fork
     ".oga": (b"WAV ", "Ogg Vorbis audio file", True),
     ".flac": (b"WAV ", "FLAC audio file", True),    # decoded by the RepriseOS fork
+    ".m4v": (b"M4V ", "MPEG-4 video file", True),
+    ".mp4": (b"MP4 ", "MPEG-4 video file", True),   # audio-only .mp4 is written as AAC
+    ".mov": (b"MOV ", "QuickTime movie file", True),
 }
 
 # canonical field -> keys per tag container
@@ -38,6 +43,8 @@ MP4 = {
     "mood": ["----:com.apple.iTunes:MOOD"], "comment": ["©cmt"],
     "description": ["ldes", "desc"], "sort_artist": ["soar"], "sort_album": ["soal"], "sort_title": ["sonm"],
     "sort_album_artist": ["soaa"], "bpm": ["tmpo"],
+    "tv_show": ["tvsh"], "season": ["tvsn"], "episode": ["tves"], "episode_id": ["tven"],
+    "network": ["tvnn"], "media_kind": ["stik"],
 }
 VORBIS = {
     "title": ["title"], "artist": ["artist"], "album": ["album"],
@@ -102,7 +109,7 @@ def read(path: str) -> dict:
     if m is None:
         raise ValueError("unrecognised audio file")
     tags = m.tags or {}
-    if ext in (".m4a", ".m4b", ".aac"):
+    if ext in (".m4a", ".m4b", ".aac") or ext in VIDEO_EXTS:
         table = MP4
     elif ext == ".mp3" or ext == ".wav":
         table = ID3
@@ -143,6 +150,17 @@ def read(path: str) -> dict:
     out["compilation"] = bool(cv) and str(cv[0]).strip().lower() in ("1", "true", "yes")
     bv = get("bpm")
     out["bpm"] = _int(bv[0]) if bv else 0
+
+    if table is MP4:
+        for field in ("tv_show", "episode_id", "network"):
+            vals = get(field)
+            out[field] = str(vals[0]).strip() if vals else ""
+        for field in ("season", "episode", "media_kind"):
+            vals = get(field)
+            out[field] = _int(vals[0]) if vals else 0
+    if ext in VIDEO_EXTS:
+        from .video import probe
+        out["video"] = probe(path)
 
     info = m.info
     out["length_ms"] = int(round((getattr(info, "length", 0) or 0) * 1000))

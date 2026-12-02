@@ -14,7 +14,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
-from . import artwork, genius, hash58, playcounts, tags
+from . import artwork, genius, hash58, playcounts, tags, video
 from .build import apply_tracks, genius_mix_id, track_from_tags
 from .itunesdb import ITunesDB
 from .library import Cache, Row, now
@@ -66,7 +66,7 @@ def scan(root: str, folders: list[str]) -> dict[str, tuple[int, int]]:
         for dp, dns, fns in os.walk(base):
             dns[:] = [d for d in dns if not d.startswith(".")]
             for fn in fns:
-                if fn.startswith(".") or os.path.splitext(fn)[1].lower() not in tags.AUDIO_EXTS:
+                if fn.startswith(".") or os.path.splitext(fn)[1].lower() not in tags.MEDIA_EXTS:
                     continue
                 full = os.path.join(dp, fn)
                 st = os.stat(full)
@@ -155,6 +155,29 @@ def make_podcast(t, rel: str, row: Row) -> None:
         t.released = row.mtime
     text = (row.tags or {}).get("description") or (row.tags or {}).get("comment") or ""
     text = html.unescape(_HTML.sub("", text)).strip()
+    t.description = text[:2000]
+
+
+# ---------------------------------------------------------------- videos
+VIDEOS = "Videos"
+CONVERT = ('ffmpeg -i IN -c:v libx264 -profile:v baseline -level 3.0 '
+           '-vf "scale=\'min(640,iw)\':-2" -b:v 1500k -c:a aac -b:a 160k -ac 2 OUT.m4v')
+
+
+def make_video(t, rel: str, tg: dict) -> None:
+    """Movies, TV shows and music videos for the Videos menus."""
+    t.mediatype = video.media_type(rel, tg)
+    if t.mediatype == video.TV_SHOW:
+        show, t.season, t.episode = video.tv_fields(rel, tg)
+        t.tv_show = show
+        t.album = t.album or show
+        t.artist = t.artist or show
+        t.tv_episode = tg.get("episode_id", "") or (
+            f"S{t.season:02d}E{t.episode:02d}" if t.episode else "")
+        t.tv_network = tg.get("network", "")
+        t.track_nr = t.track_nr or t.episode
+    t.compilation = False
+    text = tg.get("description") or ""
     t.description = text[:2000]
 
 
@@ -261,7 +284,7 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
     log(f"Scanning {', '.join(folders)} ...")
     found = scan(root, folders)
     todo = [p for p, (s, m) in found.items() if p not in rows or not unchanged(rows[p], s, m)]
-    log(f"  {len(found)} audio files, {len(todo)} new or changed")
+    log(f"  {len(found)} files, {len(todo)} new or changed")
 
     def read_one(p):
         try:
@@ -323,6 +346,7 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
     rows_by_id = {r.id: r for r in rows.values()}
     shorten = Shortener(root)
     tracks, skipped_fmt, errors, too_long, shortened = [], {}, [], [], 0
+    unplayable, heavy = [], []
     included = set()
     art_tracks = []
     for p in sorted(found):
@@ -337,22 +361,36 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
         if r.tags is None:
             errors.append((p, r.error))
             continue
+        vinfo = r.tags.get("video") if ext in tags.VIDEO_EXTS else None
+        if vinfo:
+            kbps = r.size * 8 // max(1, r.tags.get("length_ms", 0))
+            why = video.problem(vinfo, kbps)
+            if why:
+                unplayable.append((p, why))
+                continue
+            if kbps > video.MAX_KBPS:
+                heavy.append((p, kbps))
         loc = shorten.folders(p) if short_folders else (p if fits(p) else shorten(p))
         if loc is None:
             too_long.append(p)
             continue
         shortened += loc != p and not short_folders
-        t = track_from_tags(loc, r.tags, r.size, r.mtime, ext=ext)
+        # an .mp4 or .mov without a video track is AAC audio
+        t = track_from_tags(loc, r.tags, r.size, r.mtime,
+                            ext=ext if vinfo or ext not in tags.VIDEO_EXTS else ".m4a")
         if not r.tags.get("title"):  # the location's name is an 8.3 alias
             t.title = os.path.splitext(os.path.basename(p))[0]
         t.id, t.dbid, t.added = r.id, r.dbid, r.added
         t.playcount, t.skipcount, t.rating = r.playcount, r.skipcount, r.rating
         t.last_played, t.last_skipped = r.last_played, r.last_skipped
+        if vinfo:
+            make_video(t, p, r.tags)
         if p.split("/", 1)[0].casefold() == PODCASTS.casefold():
             make_podcast(t, p, r)
         tracks.append(t)
         included.add(r.id)
-        art_tracks.append(artwork.ArtTrack(r.id, r.dbid, p))
+        if not vinfo:  # album art comes per folder; videos keep the iPod's own icon
+            art_tracks.append(artwork.ArtTrack(r.id, r.dbid, p))
 
     playlists = read_playlists(root, {r: rows[r].id for r in found if rows[r].id in included})
     gdata = None
@@ -360,7 +398,7 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
         t_g = time.time()
         gtracks = []
         for t in tracks:
-            if t.podcast:
+            if t.podcast or t.mediatype:
                 continue
             tg = rows_by_id[t.id].tags or {}
             region = tg.get("grouping", "")
@@ -398,6 +436,15 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
         log(f"  ... and {len(errors) - 20} more unreadable files")
     for p in too_long:
         log(f"  path too long even with short names, left out: {p}")
+    videos = sum(1 for t in tracks if t.mediatype)
+    if videos or unplayable:
+        log(f"  videos: {videos} added to the Videos menus")
+    for p, why in unplayable:
+        log(f"  video the iPod cannot play, left out: {p}: {why}")
+    for p, kbps in heavy:
+        log(f"  video at {kbps} kbps may stutter (the iPod is rated for {video.MAX_KBPS}): {p}")
+    if unplayable:
+        log(f"  convert with: {CONVERT}")
     log(f"  iTunesDB size {len(out) / 1e6:.1f} MB, {time.time() - t0:.0f} s")
 
     if dry_run:
@@ -433,7 +480,7 @@ def main(argv=None):
     ap.add_argument("root", help="mount point of the iPod")
     ap.add_argument("--folder", action="append", dest="folders",
                     help="folder (relative to the root) to index; repeatable "
-                         "(default: Music, plus Podcasts if present)")
+                         "(default: Music, plus Podcasts and Videos if present)")
     ap.add_argument("--guid", help="FireWire GUID / USB serial (auto-detected)")
     ap.add_argument("--dry-run", action="store_true", help="scan and report, write nothing")
     ap.add_argument("--jobs", type=int, default=16, help="parallel tag readers (default 16)")
@@ -450,8 +497,8 @@ def main(argv=None):
     for item in a.experimental:
         ext, _, n = item.partition(":")
         exp[ext.lower() if ext.startswith(".") else "." + ext.lower()] = int(n or 1_000_000)
-    folders = a.folders or ["Music"] + (
-        [PODCASTS] if os.path.isdir(os.path.join(a.root, PODCASTS)) else [])
+    folders = a.folders or ["Music"] + [
+        d for d in (PODCASTS, VIDEOS) if os.path.isdir(os.path.join(a.root, d))]
     return sync(a.root, folders, a.guid, a.dry_run, a.jobs, exp, art=not a.no_art,
                 short_folders=not a.long_folder_names, allow_mass_removal=a.allow_mass_removal,
                 use_genius=not a.no_genius)

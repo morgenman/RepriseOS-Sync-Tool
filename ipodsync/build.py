@@ -20,6 +20,7 @@ MAC_EPOCH_OFFSET = 2082844800  # seconds from 1904-01-01 to 1970-01-01
 # mhod string types
 TITLE, LOCATION, ALBUM, ARTIST, GENRE, FILETYPE, COMMENT = 1, 2, 3, 4, 5, 6, 8
 COMPOSER, GROUPING, DESCRIPTION, ALBUM_ARTIST = 12, 13, 14, 22
+TV_SHOW, TV_EPISODE, TV_NETWORK = 19, 20, 21
 ALBUM_ALBUM, ALBUM_ARTIST_MHIA = 200, 201
 PLAYLIST_POS = 100
 LIB_INDEX, LIB_JUMPTABLE = 52, 53
@@ -66,6 +67,12 @@ class Track:
     genius_id: int = 0          # Extras.itdb Genius key (0 = no Genius for this track)
     stream_rate: int = 0        # decoded by the firmware: the 16-bit PCM it serves ...
     stream_channels: int = 0    # ... (0 = played natively)
+    mediatype: int = 0          # iTunesDB media type for videos (0 = audio / podcast)
+    tv_show: str = ""
+    tv_episode: str = ""        # episode ID, e.g. "S01E02"
+    tv_network: str = ""
+    season: int = 0
+    episode: int = 0
     # assigned at build time
     id: int = 0
     dbid: int = 0
@@ -188,7 +195,16 @@ def mhit(t: Track, id_0x24: bytes) -> Chunk:
         h[0xA6] = 1                                  # remember playback position
         h[0xA7] = 1                                  # podcast: Now Playing shows the show
         h[0xB2] = 1 if t.playcount else 2            # 2 = unplayed (blue dot)
-    P("I", 0xD0, 4 if t.podcast else 1)              # mediatype: podcast / audio
+    if t.mediatype:                                  # a video
+        h[0x1C] = h[0x1D] = 0                        # type1/type2 are for audio
+        h[0xB1] = 1                                  # movie flag
+        if t.mediatype & 0x42:                       # movies and TV: resume, no shuffle
+            h[0xA5] = h[0xA6] = 1
+        P("II", 0xD4, t.season, t.episode)
+    mediatype = t.mediatype or 1
+    if t.podcast:
+        mediatype = 6 if t.mediatype else 4          # video podcast / podcast
+    P("I", 0xD0, mediatype)
     P("I", 0x120, t.album_id)
     h[0x124:0x12C] = id_0x24
     P("I", 0x12C, size)
@@ -200,7 +216,8 @@ def mhit(t: Track, id_0x24: bytes) -> Chunk:
             string_mhod(FILETYPE, t.kind)]
     for typ, val in ((ARTIST, t.artist), (ALBUM, t.album), (GENRE, t.genre),
                      (COMPOSER, t.composer), (GROUPING, t.grouping),
-                     (ALBUM_ARTIST, t.album_artist), (DESCRIPTION, t.description)):
+                     (ALBUM_ARTIST, t.album_artist), (DESCRIPTION, t.description),
+                     (TV_SHOW, t.tv_show), (TV_EPISODE, t.tv_episode), (TV_NETWORK, t.tv_network)):
         if val:
             kids.append(string_mhod(typ, val))
     return Chunk(b"mhit", h, kids)
