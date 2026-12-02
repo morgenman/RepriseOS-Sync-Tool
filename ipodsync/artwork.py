@@ -29,8 +29,9 @@ ARTWORK = "iPod_Control/Artwork"
 # the video-poster slot (media type 2) and 1069 (142) the Genius Mix list cover,
 # so neither is written for albums. Sizes from the firmware descriptor FUN_080fad38.
 FORMATS = {1061: (55, 55, 56), 1055: (128, 128, 128), 1060: (320, 320, 320),
-           1069: (142, 142, 142)}
+           1068: (128, 128, 128), 1069: (142, 142, 142)}
 ALBUM_FORMATS = (1061, 1055, 1060)
+VIDEO_FORMATS = ALBUM_FORMATS + (1068,)   # 1068: the video poster (128, as 1055)
 PLAYLIST_FORMATS = (1069, 1055)     # Genius Mix covers (FUN_081ab23c / FUN_081ab6cc)
 
 
@@ -309,12 +310,35 @@ class ArtTrack:
     id: int
     dbid: int
     path: str            # relative to the iPod root, '/'-separated
+    video: bool = False  # its own image: a frame from the middle of the video
+
+
+def video_frame(full: str) -> bytes | None:
+    """A PNG of the frame halfway through a video (needs ffmpeg)."""
+    import shutil
+    import subprocess
+
+    import mutagen
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        length = getattr(mutagen.File(full).info, "length", 0) or 0
+        r = subprocess.run([ffmpeg, "-loglevel", "error", "-ss", f"{length / 2:.2f}", "-i", full,
+                            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                           capture_output=True, timeout=120)
+    except Exception:  # noqa: BLE001 - no thumbnail is not an error
+        return None
+    return r.stdout or None
 
 
 def _source_bytes(root: str, src: str) -> bytes | None:
-    """src is 'file:<rel>' or 'embedded:<rel>'."""
+    """src is 'file:<rel>', 'embedded:<rel>' or 'frame:<rel>' (a video)."""
     kind, rel = src.split(":", 1)
     full = os.path.join(root, rel)
+    if kind == "frame":
+        return video_frame(full)
     if kind == "file":
         try:
             return open(full, "rb").read()
@@ -456,19 +480,24 @@ def build(root: str, tracks: list[ArtTrack], db: sqlite3.Connection, log, jobs: 
             cache.forget_images()
             ithmb.wipe()
 
-    # 1. one source per album folder
+    # 1. one source per album folder, and one per video (keyed by its path)
     by_dir: dict[str, list[ArtTrack]] = {}
     for t in tracks:
-        by_dir.setdefault(os.path.dirname(t.path), []).append(t)
+        by_dir.setdefault(t.path if t.video else os.path.dirname(t.path), []).append(t)
     dir_hash: dict[str, tuple[str, int] | None] = {}
     todo: dict[str, bytes] = {}          # image hash -> source bytes, for missing formats
+    wanted: dict[str, tuple[int, ...]] = {}   # image hash -> formats it needs
     read = 0
     for d, members in sorted(by_dir.items()):
-        img = folder_image(os.path.join(root, d))
-        if img:
+        video = members[0].video
+        img = None if video else folder_image(os.path.join(root, d))
+        if video:
+            src = "frame:" + d
+        elif img:
             src = "file:" + os.path.relpath(img, root).replace(os.sep, "/")
         else:
             src = "embedded:" + sorted(m.path for m in members)[0]
+        formats = VIDEO_FORMATS if video else ALBUM_FORMATS
         st = os.stat(os.path.join(root, src.split(":", 1)[1]))
         cached = cache.source(d)
         if cached and cached[0] == src and cached[1] == st.st_size and cached[2] == int(st.st_mtime):
@@ -479,22 +508,24 @@ def build(root: str, tracks: list[ArtTrack], db: sqlite3.Connection, log, jobs: 
             h = hashlib.sha1(data).hexdigest() if data else None
             nbytes = len(data) if data else 0
             cache.put_source(d, src, st.st_size, int(st.st_mtime), h, nbytes)
-            if h and _missing(cache.image(h)) != set():
+            if h and _missing(cache.image(h), formats) != set():
                 todo[h] = data
         dir_hash[d] = (h, nbytes) if h else None
-        if h and _missing(cache.image(h)) != set() and h not in todo:
+        if h:
+            wanted[h] = tuple(sorted(set(wanted.get(h, ())) | set(formats)))
+        if h and _missing(cache.image(h), formats) != set() and h not in todo:
             data = _source_bytes(root, src)
             if data:
                 todo[h] = data
     with_art = sum(1 for v in dir_hash.values() if v)
-    log(f"  artwork: {with_art} of {len(by_dir)} album folders have art "
+    log(f"  artwork: {with_art} of {len(by_dir)} album folders and videos have art "
         f"({read} sources read, {len(todo)} images to render)")
 
     # 2. render new images (in parallel) and append them
     if todo and write:
         done = 0
         with ProcessPoolExecutor(max_workers=jobs) as pool:
-            jobs_in = ((h, data, sorted(_missing(cache.image(h))))
+            jobs_in = ((h, data, sorted(_missing(cache.image(h), wanted.get(h, ALBUM_FORMATS))))
                        for h, data in todo.items())
             for h, rendered in pool.map(_render_job, jobs_in, chunksize=8):
                 done += 1

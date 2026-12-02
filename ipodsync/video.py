@@ -117,7 +117,8 @@ def problem(info: dict, kbps: int) -> str | None:
 
 def media_type(rel: str, tags: dict) -> int:
     """Movie, TV show or music video: the file's iTunes media kind if it has
-    one, else its folder under Videos/ (Movies, TV Shows, Music Videos)."""
+    one, else its folder under Videos/ (Movies, TV Shows, Music Videos). Any
+    other video is a music video."""
     stik = tags.get("media_kind", 0)
     if stik in STIK:
         return STIK[stik]
@@ -126,7 +127,7 @@ def media_type(rel: str, tags: dict) -> int:
     parts = rel.split("/")
     if len(parts) > 2 and parts[1].casefold() in FOLDERS:
         return FOLDERS[parts[1].casefold()]
-    return MOVIE
+    return MUSIC_VIDEO
 
 
 def tv_fields(rel: str, tags: dict) -> tuple[str, int, int]:

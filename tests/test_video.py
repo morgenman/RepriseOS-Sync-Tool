@@ -48,7 +48,7 @@ def test_audio_only_mp4_has_no_video(tmp_path):
 def test_media_type_and_tv_fields():
     assert video.media_type("Videos/Movies/x.m4v", {}) == video.MOVIE
     assert video.media_type("Videos/Music Videos/x.m4v", {}) == video.MUSIC_VIDEO
-    assert video.media_type("Videos/whatever.m4v", {}) == video.MOVIE
+    assert video.media_type("Videos/whatever.m4v", {}) == video.MUSIC_VIDEO
     assert video.media_type("Videos/Movies/x.m4v", {"media_kind": 10}) == video.TV_SHOW
     rel = "Videos/TV Shows/Some Show/Season 2/Pilot S02E05.m4v"
     assert video.media_type(rel, {}) == video.TV_SHOW
@@ -69,3 +69,13 @@ def test_mhit_video_fields():
     assert {19, 20} <= kinds
     audio = mhit(Track(location="Music/a.mp3", title="a"), bytes(8)).header
     assert struct.unpack_from("<I", audio, 0xD0)[0] == 1 and audio[0xB1] == 0
+
+
+@pytest.mark.skipif(not FFMPEG, reason="needs ffmpeg")
+def test_video_frame_thumbnail(tmp_path):
+    from ipodsync import artwork
+    p = make(tmp_path / "t.m4v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac")
+    png = artwork.video_frame(str(p))
+    assert png and png[:8] == b"\x89PNG\r\n\x1a\n"
+    rendered = artwork.render(png, artwork.VIDEO_FORMATS)
+    assert sorted(r[0] for r in rendered) == sorted(artwork.VIDEO_FORMATS)

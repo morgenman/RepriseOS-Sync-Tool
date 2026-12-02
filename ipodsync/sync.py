@@ -389,8 +389,7 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
             make_podcast(t, p, r)
         tracks.append(t)
         included.add(r.id)
-        if not vinfo:  # album art comes per folder; videos keep the iPod's own icon
-            art_tracks.append(artwork.ArtTrack(r.id, r.dbid, p))
+        art_tracks.append(artwork.ArtTrack(r.id, r.dbid, p, video=bool(vinfo)))
 
     playlists = read_playlists(root, {r: rows[r].id for r in found if rows[r].id in included})
     gdata = None
