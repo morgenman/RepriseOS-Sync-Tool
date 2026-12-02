@@ -32,8 +32,8 @@ and high-resolution WAV. MP3, AAC, ALAC and 16-bit WAV play on stock firmware as
   menus. The iTunes media kind and TV tags are used when the file has them;
   otherwise the folder decides: `Videos/Movies/`, `Videos/Music Videos/`, or
   `Videos/TV Shows/<Show>/[Season N/]` with `S01E02` or `1x02` in the file name.
-  Anything else is a music video. Each video's thumbnail is the frame halfway
-  through it (needs `ffmpeg`). The Classic plays H.264 Baseline (up to level
+  Anything else is a music video. Each video's thumbnail is its embedded cover
+  (e.g. a movie poster), else the frame halfway through it (needs `ffmpeg`). The Classic plays H.264 Baseline (up to level
   3.0) or MPEG-4 at up to 640x480 in `.m4v`, `.mp4` or `.mov`; other videos are left
   out and listed with an ffmpeg command that converts them.
 - **Podcasts** from `Podcasts/<show>/`. A `[YYYY-MM-DD]` prefix on the file name

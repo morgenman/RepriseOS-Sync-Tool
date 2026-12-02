@@ -310,7 +310,7 @@ class ArtTrack:
     id: int
     dbid: int
     path: str            # relative to the iPod root, '/'-separated
-    video: bool = False  # its own image: a frame from the middle of the video
+    video: bool = False  # its own image: its cover, else the frame halfway through
 
 
 def video_frame(full: str) -> bytes | None:
@@ -337,8 +337,8 @@ def _source_bytes(root: str, src: str) -> bytes | None:
     """src is 'file:<rel>', 'embedded:<rel>' or 'frame:<rel>' (a video)."""
     kind, rel = src.split(":", 1)
     full = os.path.join(root, rel)
-    if kind == "frame":
-        return video_frame(full)
+    if kind == "frame":  # a video: its embedded cover (a poster), else a frame
+        return embedded_image(full) or video_frame(full)
     if kind == "file":
         try:
             return open(full, "rb").read()
