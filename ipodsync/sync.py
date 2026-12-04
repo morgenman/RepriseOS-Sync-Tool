@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from . import artwork, genius, hash58, playcounts, tags, video
@@ -179,6 +180,46 @@ def make_video(t, rel: str, tg: dict) -> None:
     t.compilation = False
     text = tg.get("description") or ""
     t.description = text[:2000]
+
+
+# ---------------------------------------------------------------- spellings
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold().strip()
+
+
+def unify_spellings(tracks) -> int:
+    """One spelling per name. The firmware sorts case-insensitively but lists
+    each distinct string as its own entry, so 'System Of A Down' and 'System
+    of a Down' became two entries whose tracks interleaved in the Artists,
+    Album Artists and Albums menus. Each name takes the spelling most of its
+    tracks use (albums: per album artist). Returns the number of tracks changed."""
+    def canonical(values):
+        counts: dict[str, Counter] = {}
+        for key, v in values:
+            if v:
+                counts.setdefault(key, Counter())[v] += 1
+        return {k: max(c.items(), key=lambda kv: (kv[1], kv[0]))[0] for k, c in counts.items()}
+
+    names = canonical((_fold(v), v) for t in tracks for v in (t.artist, t.album_artist))
+    genres = canonical((_fold(t.genre), t.genre) for t in tracks)
+    composers = canonical((_fold(t.composer), t.composer) for t in tracks)
+    changed = set()
+    for t in tracks:
+        before = (t.artist, t.album_artist, t.genre, t.composer)
+        t.artist = names.get(_fold(t.artist), t.artist) if t.artist else t.artist
+        t.album_artist = names.get(_fold(t.album_artist), t.album_artist) if t.album_artist else ""
+        t.genre = genres.get(_fold(t.genre), t.genre) if t.genre else ""
+        t.composer = composers.get(_fold(t.composer), t.composer) if t.composer else ""
+        if before != (t.artist, t.album_artist, t.genre, t.composer):
+            changed.add(id(t))
+    albums = canonical(((_fold(t.album_artist or t.artist), _fold(t.album)), t.album) for t in tracks)
+    for t in tracks:
+        if t.album:
+            new = albums.get((_fold(t.album_artist or t.artist), _fold(t.album)), t.album)
+            if new != t.album:
+                changed.add(id(t))
+            t.album = new
+    return len(changed)
 
 
 # ---------------------------------------------------------------- playlists
@@ -391,6 +432,7 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
         included.add(r.id)
         art_tracks.append(artwork.ArtTrack(r.id, r.dbid, p, video=bool(vinfo)))
 
+    respelled = unify_spellings([t for t in tracks if not t.podcast])
     playlists = read_playlists(root, {r: rows[r].id for r in found if rows[r].id in included})
     gdata = None
     if use_genius:
@@ -425,6 +467,9 @@ def sync(root: str, folders: list[str], guid: str | None, dry_run: bool, jobs: i
     # 5. report and write
     log(f"\nTracks in database: {len(tracks)}  (added {added}, moved {moved}, "
         f"re-read {updated}, removed {len(gone)}; play stats merged for {merged})")
+    if respelled:
+        log(f"  {respelled} tracks use another spelling of their artist, album or genre "
+            f"(names that differ only in case)")
     if shortened:
         log(f"  {shortened} paths written with FAT short names to fit the 257-byte limit")
     if skipped_fmt:

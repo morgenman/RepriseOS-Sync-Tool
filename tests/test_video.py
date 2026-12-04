@@ -79,3 +79,4 @@ def test_video_frame_thumbnail(tmp_path):
     assert png and png[:8] == b"\x89PNG\r\n\x1a\n"
     rendered = artwork.render(png, artwork.VIDEO_FORMATS)
     assert sorted(r[0] for r in rendered) == sorted(artwork.VIDEO_FORMATS)
+
