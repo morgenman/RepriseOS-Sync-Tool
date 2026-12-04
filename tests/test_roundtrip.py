@@ -49,8 +49,17 @@ def test_apply_tracks_builds_consistent_db():
     assert len(secs[4].children[0].children) == 3  # (X,B) (X,A) (Y,C)
     master = secs[2].children[0].children[0]
     assert len(master.find(b"mhip")) == 3
-    # The firmware sorts the library itself; we must not ship our own order.
-    assert not [m for m in master.find(b"mhod") if m.get_u32(12) in (52, 53)]
+    # The firmware sorts the library itself; we must not ship our own order
+    # (mhod 52), only jump tables (mhod 53) whose starts follow its order.
+    assert not [m for m in master.find(b"mhod") if m.get_u32(12) == 52]
+    jumps = {struct.unpack_from("<I", m.body, 0)[0]: m for m in master.find(b"mhod")
+             if m.get_u32(12) == 53}
+    assert set(jumps) == {3, 4, 5, 7, 18}
+    songs = jumps[3].body
+    n = struct.unpack_from("<I", songs, 4)[0]
+    entries = [struct.unpack_from("<HHII", songs, 16 + 12 * i) for i in range(n)]
+    # Alpha, beta (A, B), then the katakana title in its own row
+    assert [(chr(l), s, c) for l, _, s, c in entries] == [("A", 0, 1), ("B", 1, 1), ("カ", 2, 1)]
 
 
 def test_tracks_written_in_ascending_id_order():

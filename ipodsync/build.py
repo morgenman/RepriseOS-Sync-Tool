@@ -13,6 +13,7 @@ import struct
 import unicodedata
 from dataclasses import dataclass, field
 
+from . import collate
 from .itunesdb import Chunk, ITunesDB
 
 MAC_EPOCH_OFFSET = 2082844800  # seconds from 1904-01-01 to 1970-01-01
@@ -309,6 +310,39 @@ def _index_mhods(sort_type: int, tracks: list[Track], with_jump: bool) -> list[C
 # them it sorts the library itself on first use (MediaList_BuildOrderIndex).
 WRITE_SORT_INDEXES = False
 
+# Jump tables (mhod 53) are separate: the importer files each under its order
+# (0x0808a2fc) without an index, as (letter, first position) pairs, and the
+# scroll letter comes from them. Without one the firmware makes only Latin
+# letters. Positions count tracks in the firmware's own order, which is by the
+# primary field first (fields from MediaList_GetOrderSortFields), so sorting
+# by that field with collate.key gives the same group starts.
+WRITE_JUMP_TABLES = True
+JUMP_FIELDS = {
+    0x03: lambda t: t.title,      # order 5, Songs
+    0x04: lambda t: t.album,      # order 6, Albums
+    0x05: lambda t: t.artist,     # order 7, Artists (artist first: RepriseOS album_order.c)
+    0x07: lambda t: t.genre,      # order 9, Genres
+    0x12: lambda t: t.composer,   # order 24, Composers
+}
+
+
+def _jump_mhod(sort_type: int, tracks: list[Track]) -> Chunk:
+    field = JUMP_FIELDS[sort_type]
+    keys = sorted(collate.key(field(t)) for t in tracks)
+    entries: list[list[int]] = []
+    for pos, k in enumerate(keys):
+        letter = collate.jump_letter(k)
+        if entries and entries[-1][0] == letter:
+            entries[-1][2] += 1
+        else:
+            entries.append([letter, pos, 1])
+    h = bytearray(24)
+    h[0:4] = b"mhod"
+    struct.pack_into("<III", h, 4, 24, 24 + 16 + 12 * len(entries), LIB_JUMPTABLE)
+    body = struct.pack("<II", sort_type, len(entries)) + bytes(8)
+    body += b"".join(struct.pack("<HHII", l, 0, s, c) for l, s, c in entries)
+    return Chunk(b"mhod", h, body=body)
+
 
 def _rebuild_master(pl: Chunk, tracks: list[Track]) -> None:
     """Refill a master playlist (mhyp) with every track (and, if enabled, fresh
@@ -325,8 +359,12 @@ def _rebuild_master(pl: Chunk, tracks: list[Track]) -> None:
             has_jump.add(st)
         else:
             kept.append(c)
-    idx = [m for st in sort_types for m in _index_mhods(st, tracks, st in has_jump)
-           ] if WRITE_SORT_INDEXES else []
+    if WRITE_SORT_INDEXES:
+        idx = [m for st in sort_types for m in _index_mhods(st, tracks, st in has_jump)]
+    elif WRITE_JUMP_TABLES:
+        idx = [_jump_mhod(st, tracks) for st in JUMP_FIELDS]
+    else:
+        idx = []
     items = [mhip(t.id, pos) for pos, t in enumerate(tracks)]
     pl.children = kept + idx + items
 
